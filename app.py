@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 import shap
 from sklearn.calibration import CalibratedClassifierCV
@@ -87,14 +86,16 @@ with tab_roi:
     c.metric("Customers targeted", f"{int(preds.sum()):,}")
     st.metric("Illustrative 6-month net retention value", f"${eval_df['estimated_net_value'].sum():,.0f}")
     st.caption("Illustration = monthly charge × assumed save rate × 6 months − offer cost, for targeted customers. It is not a causal estimate.")
-    fig = px.histogram(eval_df, x="churn_probability", color="actual_churn", nbins=30, barmode="overlay", opacity=.70, title="Test-set calibrated churn probability distribution", labels={"actual_churn": "Observed churn"})
-    st.plotly_chart(fig, use_container_width=True)
+    eval_df["probability_band"] = pd.cut(eval_df["churn_probability"], bins=np.linspace(0, 1, 21), include_lowest=True).astype(str)
+    distribution = eval_df.groupby(["probability_band", "actual_churn"], observed=False).size().unstack(fill_value=0)
+    st.subheader("Test-set calibrated churn probability distribution")
+    st.bar_chart(distribution)
     st.dataframe(eval_df[["actual_churn", "churn_probability", "targeted", "estimated_net_value"]].head(25), use_container_width=True, hide_index=True)
 
 with tab_shap:
     importance = pd.DataFrame({"feature": FEATURES, "mean_abs_shap": np.abs(shap_values).mean(axis=0)}).sort_values("mean_abs_shap")
-    fig = px.bar(importance.tail(10), x="mean_abs_shap", y="feature", orientation="h", title="Top features by mean absolute SHAP value", labels={"mean_abs_shap": "Mean |SHAP|"})
-    st.plotly_chart(fig, use_container_width=True)
+    st.subheader("Top features by mean absolute SHAP value")
+    st.bar_chart(importance.tail(10).set_index("feature")["mean_abs_shap"])
     st.caption("SHAP values explain the underlying XGBoost model output. They describe associations learned from synthetic data, not causation.")
 
 with tab_score:
