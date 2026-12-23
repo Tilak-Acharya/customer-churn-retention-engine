@@ -1,83 +1,151 @@
 from __future__ import annotations
+
+import io
 import numpy as np
 import pandas as pd
+import plotly.express as px
+import requests
 import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
+                             precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-st.set_page_config(page_title="Customer Churn & Retention Intelligence", page_icon="📉", layout="wide")
-FEATURES = ["tenure_months","monthly_charge","support_tickets","autopay","usage_drop_pct","contract_month_to_month","contract_one_year","contract_two_year"]
+st.set_page_config(page_title="Customer Churn & Retention Intelligence | v2", page_icon="📉", layout="wide")
+DATA_URL = "https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/master/data/Telco-Customer-Churn.csv"
+NUMERIC = ["tenure", "MonthlyCharges", "TotalCharges", "SeniorCitizen"]
+CATEGORICAL = ["gender", "Partner", "Dependents", "PhoneService", "MultipleLines", "InternetService",
+               "OnlineSecurity", "OnlineBackup", "DeviceProtection", "TechSupport", "StreamingTV",
+               "StreamingMovies", "Contract", "PaperlessBilling", "PaymentMethod"]
 
-@st.cache_data
-def generate_dataset(n=4500, seed=42):
-    rng=np.random.default_rng(seed)
-    tenure=rng.integers(1,61,n); charge=np.round(rng.uniform(25,160,n),2)
-    tickets=rng.poisson(1.4,n); contract=rng.choice(["Month-to-Month","One-Year","Two-Year"],n,p=[.55,.25,.20])
-    autopay=rng.choice([0,1],n,p=[.35,.65]); drop=np.clip(rng.normal(12,18,n),-40,85)
-    risk=np.select([contract=="Month-to-Month",contract=="One-Year"],[1.15,.2],default=-.5)
-    z=-1.6+risk-.035*tenure+.014*charge+.32*tickets-.45*autopay+.025*drop
-    p=1/(1+np.exp(-z)); y=rng.binomial(1,np.clip(p,.02,.92))
-    return pd.DataFrame({"customer_id":[f"CUST_{10000+i}" for i in range(n)],"tenure_months":tenure,"monthly_charge":charge,"support_tickets":tickets,"contract_type":contract,"autopay":autopay,"usage_drop_pct":np.round(drop,1),"churned":y})
+@st.cache_data(ttl=86400, show_spinner="Loading IBM's public historical telco sample…")
+def load_public_data() -> pd.DataFrame:
+    response = requests.get(DATA_URL, timeout=45)
+    response.raise_for_status()
+    frame = pd.read_csv(io.BytesIO(response.content))
+    frame["TotalCharges"] = pd.to_numeric(frame["TotalCharges"].replace(" ", np.nan), errors="coerce")
+    return frame
 
-def features(df):
-    x=np.column_stack([df["tenure_months"],df["monthly_charge"],df["support_tickets"],df["autopay"],df["usage_drop_pct"],(df["contract_type"]=="Month-to-Month").astype(int),(df["contract_type"]=="One-Year").astype(int),(df["contract_type"]=="Two-Year").astype(int)]).astype(float)
-    return x
+@st.cache_data(show_spinner="Training and evaluating the churn model…")
+def train_model(data: pd.DataFrame):
+    x = data[NUMERIC + CATEGORICAL].copy()
+    y = data["Churn"].map({"Yes": 1, "No": 0}).astype(int)
+    x_train, x_test, y_train, y_test = train_test_split(
+        x, y, test_size=0.25, random_state=42, stratify=y
+    )
+    prep = ColumnTransformer([
+        ("numeric", Pipeline([("impute", SimpleImputer(strategy="median")), ("scale", StandardScaler())]), NUMERIC),
+        ("categorical", Pipeline([("impute", SimpleImputer(strategy="most_frequent")),
+                                  ("onehot", OneHotEncoder(handle_unknown="ignore"))]), CATEGORICAL),
+    ])
+    model = Pipeline([("prep", prep), ("classifier", LogisticRegression(max_iter=1500, class_weight="balanced"))])
+    model.fit(x_train, y_train)
+    probabilities = model.predict_proba(x_test)[:, 1]
+    metrics = {"roc_auc": roc_auc_score(y_test, probabilities),
+               "pr_auc": average_precision_score(y_test, probabilities),
+               "base_rate": float(y_test.mean())}
+    return model, x_test, y_test, probabilities, metrics
 
-def sigmoid(z): return 1/(1+np.exp(-np.clip(z,-30,30)))
+st.title("Customer Churn & Retention Intelligence")
+st.caption("Version 2 · Real historical sample · Logistic regression · Holdout evaluation · Retention prioritization")
+st.info("This version replaces simulated customers with IBM's public, fictional Telco Customer Churn sample. It is historical teaching data—not a live feed or a representation of any real telecom operator.")
 
-@st.cache_resource
-def train(seed=42):
-    df=generate_dataset(seed=seed); x=features(df); y=df["churned"].to_numpy(float)
-    rng=np.random.default_rng(seed); idx=rng.permutation(len(y)); cut=int(.8*len(y)); tr,te=idx[:cut],idx[cut:]
-    mean=x[tr].mean(axis=0); scale=x[tr].std(axis=0); scale[scale==0]=1
-    xs=(x-mean)/scale; xt=np.column_stack([np.ones(len(xs)),xs])
-    w=np.zeros(xt.shape[1]); pos=max((y[tr]==0).sum(),1)/max((y[tr]==1).sum(),1)
-    weights=np.where(y[tr]==1,min(pos,5),1)
-    for _ in range(1400):
-        p=sigmoid(xt[tr]@w); grad=xt[tr].T@((p-y[tr])*weights)/len(tr)+np.r_[0,np.full(len(w)-1,.002)]
-        w-=.08*grad
-    prob=sigmoid(xt[te]@w)
-    return df,mean,scale,w,x[te],y[te],prob
-
-def auc(y,p):
-    order=np.argsort(p); ranks=np.empty(len(order)); ranks[order]=np.arange(1,len(order)+1)
-    n1=y.sum(); n0=len(y)-n1
-    return float((ranks[y==1].sum()-n1*(n1+1)/2)/(n1*n0)) if n1 and n0 else 0.5
-
-df,mean,scale,w,x_test,y_test,probs=train()
-st.title("Customer Churn & Retention Intelligence Engine")
-st.caption("Churn prediction · logistic model · retention economics · interpretable feature drivers")
-st.info("Portfolio demo using reproducible synthetic customer data. Scores and ROI are illustrative, not real customer outcomes.")
 with st.sidebar:
-    st.header("Decision controls")
-    threshold=st.slider("Churn probability threshold",.10,.90,.45,.05)
-    offer_cost=st.number_input("Retention offer cost ($ / customer)",1,500,25)
-    save_rate=st.slider("Assumed save rate",.05,.80,.25,.05)
-pred=(probs>=threshold).astype(int); tp=((pred==1)&(y_test==1)).sum(); fp=((pred==1)&(y_test==0)).sum(); fn=((pred==0)&(y_test==1)).sum()
-precision=tp/max(tp+fp,1); recall=tp/max(tp+fn,1); f1=2*precision*recall/max(precision+recall,1e-9)
-brier=float(np.mean((probs-y_test)**2))
-a,b,c,d=st.columns(4); a.metric("ROC-AUC",f"{auc(y_test,probs):.3f}"); b.metric("Brier score",f"{brier:.3f}"); c.metric("F1 score",f"{f1:.3f}"); d.metric("Test customers",f"{len(y_test):,}")
-tabs=st.tabs(["Retention economics","Churn drivers","Score a customer","Sample data"])
-with tabs[0]:
-    charges=x_test[:,1]; value=np.where(pred==1,charges*save_rate*6-offer_cost,0)
-    p,q,r=st.columns(3); p.metric("Precision",f"{precision:.1%}"); q.metric("Recall",f"{recall:.1%}"); r.metric("Customers targeted",f"{pred.sum():,}")
-    st.metric("Illustrative 6-month net retention value",f"${value.sum():,.0f}")
-    st.caption("Illustration = monthly charge × assumed save rate × 6 − offer cost, for targeted customers. Not a causal estimate.")
-    bins=np.linspace(0,1,11); hist=pd.DataFrame({"probability":pd.cut(probs,bins,include_lowest=True).astype(str),"actual churn":y_test}).groupby(["probability","actual churn"],observed=False).size().unstack(fill_value=0)
-    st.subheader("Churn probability distribution"); st.bar_chart(hist)
-    st.dataframe(pd.DataFrame({"actual_churn":y_test,"churn_probability":probs,"targeted":pred,"estimated_net_value":value}).head(25),use_container_width=True,hide_index=True)
-with tabs[1]:
-    names=["Tenure","Monthly charge","Support tickets","Autopay","Usage drop","Month-to-month","One-year","Two-year"]
-    importance=pd.Series(np.abs(w[1:]),index=names).sort_values()
-    st.subheader("Model coefficient magnitude (standardized features)")
-    st.bar_chart(importance)
-    st.caption("Coefficient magnitude indicates model influence direction-free; positive coefficients increase estimated churn odds, negative coefficients reduce them.")
-    st.dataframe(pd.DataFrame({"feature":names,"coefficient":w[1:]}).sort_values("coefficient",ascending=False),hide_index=True,use_container_width=True)
-with tabs[2]:
-    c1,c2,c3=st.columns(3); tenure=c1.slider("Tenure (months)",1,60,8); charge=c2.slider("Monthly charge ($)",25.0,160.0,95.0); tickets=c3.slider("Support tickets",0,10,3)
-    c4,c5,c6=st.columns(3); drop=c4.slider("Usage drop (%)",-40.0,85.0,35.0); contract=c5.selectbox("Contract",["Month-to-Month","One-Year","Two-Year"]); autopay=c6.selectbox("Autopay enabled",[1,0],format_func=lambda v:"Yes" if v else "No")
-    one=pd.DataFrame([{"tenure_months":tenure,"monthly_charge":charge,"support_tickets":tickets,"contract_type":contract,"autopay":autopay,"usage_drop_pct":drop}])
-    row=np.r_[1,(features(one)[0]-mean)/scale]; score=float(sigmoid(row@w))
-    st.metric("Predicted churn probability",f"{score:.1%}"); st.progress(score)
-    st.write("**Suggested action:** "+("Prioritize proactive retention outreach." if score>=threshold else "Monitor; no immediate offer under the current threshold."))
-with tabs[3]:
-    st.dataframe(df.head(100),use_container_width=True,hide_index=True)
-    st.download_button("Download synthetic customer data",df.to_csv(index=False).encode(),"synthetic_customer_churn.csv","text/csv")
+    st.header("Data & decision controls")
+    uploaded = st.file_uploader("Use another compatible customer CSV", type=["csv"])
+    threshold = st.slider("Churn-risk threshold", 0.10, 0.90, 0.40, 0.05)
+    monthly_margin = st.number_input("Assumed monthly contribution ($)", min_value=0.0, value=35.0, step=5.0)
+    save_rate = st.slider("Assumed save rate", 0.05, 0.80, 0.25, 0.05)
+    offer_cost = st.number_input("Offer cost per targeted customer ($)", min_value=0.0, value=20.0, step=5.0)
+
+try:
+    data = pd.read_csv(uploaded) if uploaded is not None else load_public_data()
+    if uploaded is not None:
+        data["TotalCharges"] = pd.to_numeric(data.get("TotalCharges"), errors="coerce")
+    required = set(NUMERIC + CATEGORICAL + ["Churn"])
+    missing = sorted(required - set(data.columns))
+    if missing:
+        st.error("CSV is missing required IBM Telco fields: " + ", ".join(missing))
+        st.stop()
+    data = data.dropna(subset=["Churn"]).copy()
+    data["Churn"] = data["Churn"].astype(str).str.strip()
+    data = data[data["Churn"].isin(["Yes", "No"])]
+    if len(data) < 100 or data["Churn"].nunique() < 2:
+        st.error("Please provide at least 100 valid rows with both Churn=Yes and Churn=No.")
+        st.stop()
+except Exception as exc:
+    st.error(f"Could not load the dataset: {exc}")
+    st.markdown(f"Download the CSV directly from [IBM's public sample repository]({DATA_URL}) and upload it in the sidebar.")
+    st.stop()
+
+model, x_test, y_test, probs, metrics = train_model(data)
+pred = (probs >= threshold).astype(int)
+scored = x_test.copy().reset_index(drop=True)
+scored["observed_churn"] = y_test.reset_index(drop=True)
+scored["churn_probability"] = probs
+scored["risk_band"] = pd.cut(probs, [-0.001, 0.30, 0.60, 1.001], labels=["Low", "Medium", "High"])
+scored["target_for_review"] = pred
+scored["illustrative_6m_net_value"] = np.where(pred == 1, monthly_margin * 6 * save_rate - offer_cost, 0.0)
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Historical customers", f"{len(data):,}")
+m2.metric("Observed churn rate", f"{(data['Churn'] == 'Yes').mean():.1%}")
+m3.metric("Holdout ROC-AUC", f"{metrics['roc_auc']:.3f}")
+m4.metric("Holdout PR-AUC", f"{metrics['pr_auc']:.3f}")
+st.caption("Evaluation uses a stratified random 75/25 holdout because this sample does not contain a reliable customer observation timestamp for temporal backtesting.")
+
+t1, t2, t3, t4 = st.tabs(["Executive overview", "Model evaluation", "Retention worklist", "Data & methodology"])
+with t1:
+    a, b = st.columns(2)
+    with a:
+        counts = data["Churn"].value_counts().rename_axis("Churn outcome").reset_index(name="Customers")
+        st.plotly_chart(px.bar(counts, x="Churn outcome", y="Customers", color="Churn outcome", title="Historical churn outcome"), use_container_width=True)
+    with b:
+        contract = data.groupby(["Contract", "Churn"]).size().reset_index(name="Customers")
+        contract["Share"] = contract["Customers"] / contract.groupby("Contract")["Customers"].transform("sum")
+        st.plotly_chart(px.bar(contract, x="Contract", y="Share", color="Churn", barmode="stack", title="Churn mix by contract", labels={"Share": "Share of contract group"}), use_container_width=True)
+    st.subheader("Customer profile signals")
+    left, right = st.columns(2)
+    with left:
+        st.plotly_chart(px.box(data, x="Churn", y="tenure", color="Churn", title="Tenure distribution by churn outcome"), use_container_width=True)
+    with right:
+        st.plotly_chart(px.box(data, x="Churn", y="MonthlyCharges", color="Churn", title="Monthly charges by churn outcome"), use_container_width=True)
+with t2:
+    precision = precision_score(y_test, pred, zero_division=0)
+    recall = recall_score(y_test, pred, zero_division=0)
+    f1 = f1_score(y_test, pred, zero_division=0)
+    a, b, c = st.columns(3)
+    a.metric("Precision", f"{precision:.1%}")
+    b.metric("Recall", f"{recall:.1%}")
+    c.metric("F1 score", f"{f1:.3f}")
+    cm = confusion_matrix(y_test, pred, labels=[0, 1])
+    st.plotly_chart(px.imshow(cm, text_auto=True, x=["Predicted stay", "Predicted churn"], y=["Actual stay", "Actual churn"], color_continuous_scale="Blues", title="Holdout confusion matrix"), use_container_width=True)
+    importance = pd.Series(np.abs(model.named_steps["classifier"].coef_[0]), index=model.named_steps["prep"].get_feature_names_out()).sort_values().tail(15).reset_index()
+    importance.columns = ["Feature", "Absolute coefficient"]
+    st.plotly_chart(px.bar(importance, x="Absolute coefficient", y="Feature", orientation="h", title="Largest standardized logistic-regression coefficients"), use_container_width=True)
+    st.caption("Absolute coefficients show model association strength, not causality. Direction is intentionally omitted from this magnitude chart.")
+with t3:
+    eligible = scored[scored["target_for_review"] == 1].sort_values("churn_probability", ascending=False)
+    a, b, c = st.columns(3)
+    a.metric("Customers flagged", f"{len(eligible):,}")
+    b.metric("Average risk among flagged", f"{eligible['churn_probability'].mean():.1%}" if len(eligible) else "—")
+    c.metric("Illustrative net value", f"${eligible['illustrative_6m_net_value'].sum():,.0f}")
+    st.caption("Illustration only: (monthly contribution × 6 × assumed save rate) − offer cost. It is not a causal uplift estimate or a forecast.")
+    show_cols = ["tenure", "Contract", "MonthlyCharges", "InternetService", "PaymentMethod", "churn_probability", "risk_band", "illustrative_6m_net_value"]
+    st.dataframe(eligible[show_cols].head(100).style.format({"MonthlyCharges": "${:,.2f}", "churn_probability": "{:.1%}", "illustrative_6m_net_value": "${:,.2f}"}), use_container_width=True, hide_index=True)
+    st.download_button("Download scored retention worklist", eligible[show_cols].to_csv(index=False).encode(), "churn_retention_worklist.csv", "text/csv")
+with t4:
+    st.markdown(f"""
+    **Dataset:** IBM Telco Customer Churn sample, a fictional telecom provider's customer snapshot. The commonly distributed sample contains 7,043 records and 21 source columns. [Source CSV]({DATA_URL}) · [IBM source repository](https://github.com/IBM/telco-customer-churn-on-icp4d).
+
+    **Refresh behavior:** the app downloads the public CSV and caches it for 24 hours. Use the upload control to test another compatible snapshot. This is not a streaming API and the historical sample is not continuously updated.
+
+    **Method:** stratified random 75/25 train/test split; median/mode imputation; standard scaling and one-hot encoding; class-weighted logistic regression; ROC-AUC, PR-AUC, precision, recall, F1 and confusion matrix.
+
+    **Limitations:** no reliable observation timestamp for time-based validation; no intervention outcomes; no causal uplift model; no live customer records. Scores should be treated as a reproducible portfolio demonstration, not operational targeting advice.
+    """)
+    st.download_button("Download the loaded dataset", data.to_csv(index=False).encode(), "ibm_telco_churn_historical.csv", "text/csv")
