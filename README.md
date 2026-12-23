@@ -1,33 +1,23 @@
-# Customer Churn & Retention Intelligence Engine
+# Customer Churn & Retention Intelligence — v2
 
-An end-to-end Streamlit portfolio app demonstrating binary churn classification, probability calibration, explainability, and cost-aware retention decision support.
+A Streamlit portfolio app using IBM's public, fictional Telco Customer Churn sample. It replaces the original synthetic-only demo with a reproducible historical-data workflow.
 
-**Live demo:** Add the deployed Streamlit URL here after deployment.
+## Features
+- Downloads and caches the IBM sample CSV for 24 hours; also supports a compatible CSV upload.
+- Cleans numeric `TotalCharges`, imputes missing values, scales numeric features and one-hot encodes categorical features.
+- Trains class-weighted logistic regression with a stratified 75/25 holdout.
+- Reports ROC-AUC, PR-AUC, precision, recall, F1 and a confusion matrix.
+- Explores churn patterns and exports a threshold-based retention worklist.
+- Includes explicit assumptions and limitations for illustrative retention economics.
 
-## What it includes
-- Reproducible synthetic telecom/SaaS customer dataset (no API key or external data required).
-- XGBoost classifier with a separate calibration split and isotonic probability calibration.
-- ROC-AUC, PR-AUC, Brier score, precision, recall, and F1.
-- SHAP global feature attribution.
-- Interactive threshold, retention-offer cost, and assumed save-rate simulator.
-- Single-customer what-if scoring and CSV export.
-
-## Run locally
-Python 3.11 is recommended.
-
+## Run
 ```bash
-python -m venv .venv
-# Windows Git Bash:
-source .venv/Scripts/activate
-# macOS/Linux:
-source .venv/bin/activate
-python -m pip install --upgrade pip
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## Data and limitations
-The app generates synthetic data with an intentionally constructed churn relationship. Metrics are for demonstrating a workflow only; they are not evidence of real-world model performance. The retention value calculation is a transparent scenario assumption, not an estimated causal treatment effect.
+## Data provenance
+IBM Telco Customer Churn sample: https://github.com/IBM/telco-customer-churn-on-icp4d
+CSV: https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/master/data/Telco-Customer-Churn.csv
 
-## Deploy
-Deploy `app.py` from this repository using [Streamlit Community Cloud](https://share.streamlit.io/). Choose branch `main`. The app requires no secrets.
+This is a fictional, historical snapshot—not a live feed. No actual telecom customer records are used. The sample has no reliable event timestamp for time-based backtesting. Retention value is a scenario calculation, not a causal estimate.
