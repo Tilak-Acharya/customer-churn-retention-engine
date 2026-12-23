@@ -1,119 +1,83 @@
 from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 import streamlit as st
-import shap
-from sklearn.calibration import CalibratedClassifierCV
-from sklearn.metrics import average_precision_score, brier_score_loss, f1_score, precision_score, recall_score, roc_auc_score
-from sklearn.model_selection import train_test_split
-from xgboost import XGBClassifier
 
 st.set_page_config(page_title="Customer Churn & Retention Intelligence", page_icon="📉", layout="wide")
-
-FEATURES = ["tenure_months", "monthly_charge", "support_tickets", "autopay", "usage_drop_pct", "contract_type_Month-to-Month", "contract_type_One-Year", "contract_type_Two-Year"]
+FEATURES = ["tenure_months","monthly_charge","support_tickets","autopay","usage_drop_pct","contract_month_to_month","contract_one_year","contract_two_year"]
 
 @st.cache_data
-def generate_dataset(n_rows: int = 4500, seed: int = 42) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    tenure = rng.integers(1, 61, n_rows)
-    charge = np.round(rng.uniform(25, 160, n_rows), 2)
-    tickets = rng.poisson(1.4, n_rows)
-    contract = rng.choice(["Month-to-Month", "One-Year", "Two-Year"], n_rows, p=[.55, .25, .20])
-    autopay = rng.choice([0, 1], n_rows, p=[.35, .65])
-    usage_drop = np.clip(rng.normal(12, 18, n_rows), -40, 85)
-    contract_risk = np.select([contract == "Month-to-Month", contract == "One-Year"], [1.15, .2], default=-.5)
-    logit = (-1.6 + contract_risk - .035 * tenure + .014 * charge + .32 * tickets - .45 * autopay + .025 * usage_drop)
-    probability = 1 / (1 + np.exp(-logit))
-    churn = rng.binomial(1, np.clip(probability, .02, .92))
-    return pd.DataFrame({"customer_id": [f"CUST_{10000+i}" for i in range(n_rows)], "tenure_months": tenure, "monthly_charge": charge, "support_tickets": tickets, "contract_type": contract, "autopay": autopay, "usage_drop_pct": np.round(usage_drop, 1), "churned": churn})
+def generate_dataset(n=4500, seed=42):
+    rng=np.random.default_rng(seed)
+    tenure=rng.integers(1,61,n); charge=np.round(rng.uniform(25,160,n),2)
+    tickets=rng.poisson(1.4,n); contract=rng.choice(["Month-to-Month","One-Year","Two-Year"],n,p=[.55,.25,.20])
+    autopay=rng.choice([0,1],n,p=[.35,.65]); drop=np.clip(rng.normal(12,18,n),-40,85)
+    risk=np.select([contract=="Month-to-Month",contract=="One-Year"],[1.15,.2],default=-.5)
+    z=-1.6+risk-.035*tenure+.014*charge+.32*tickets-.45*autopay+.025*drop
+    p=1/(1+np.exp(-z)); y=rng.binomial(1,np.clip(p,.02,.92))
+    return pd.DataFrame({"customer_id":[f"CUST_{10000+i}" for i in range(n)],"tenure_months":tenure,"monthly_charge":charge,"support_tickets":tickets,"contract_type":contract,"autopay":autopay,"usage_drop_pct":np.round(drop,1),"churned":y})
 
-def make_features(df: pd.DataFrame) -> pd.DataFrame:
-    x = pd.get_dummies(df[["tenure_months", "monthly_charge", "support_tickets", "contract_type", "autopay", "usage_drop_pct"]], columns=["contract_type"], dtype=float)
-    return x.reindex(columns=FEATURES, fill_value=0).astype(float)
+def features(df):
+    x=np.column_stack([df["tenure_months"],df["monthly_charge"],df["support_tickets"],df["autopay"],df["usage_drop_pct"],(df["contract_type"]=="Month-to-Month").astype(int),(df["contract_type"]=="One-Year").astype(int),(df["contract_type"]=="Two-Year").astype(int)]).astype(float)
+    return x
+
+def sigmoid(z): return 1/(1+np.exp(-np.clip(z,-30,30)))
 
 @st.cache_resource
-def train_pipeline(data_fingerprint: str, _df: pd.DataFrame):
-    x = make_features(_df)
-    y = _df["churned"].astype(int)
-    x_fit, x_hold, y_fit, y_hold = train_test_split(x, y, test_size=.40, random_state=42, stratify=y)
-    x_cal, x_test, y_cal, y_test = train_test_split(x_hold, y_hold, test_size=.50, random_state=43, stratify=y_hold)
-    pos_weight = (y_fit == 0).sum() / max((y_fit == 1).sum(), 1)
-    model = XGBClassifier(n_estimators=180, max_depth=4, learning_rate=.05, subsample=.85, colsample_bytree=.85, reg_lambda=1.0, scale_pos_weight=pos_weight, eval_metric="logloss", random_state=42, n_jobs=2)
-    model.fit(x_fit, y_fit)
-    calibrated = CalibratedClassifierCV(model, method="isotonic", cv="prefit")
-    calibrated.fit(x_cal, y_cal)
-    probabilities = calibrated.predict_proba(x_test)[:, 1]
-    shap_values = shap.TreeExplainer(model).shap_values(x_test)
-    metrics = {"roc_auc": roc_auc_score(y_test, probabilities), "pr_auc": average_precision_score(y_test, probabilities), "brier": brier_score_loss(y_test, probabilities), "churn_rate": float(y_test.mean())}
-    return x_test, y_test, probabilities, model, calibrated, np.asarray(shap_values), metrics
+def train(seed=42):
+    df=generate_dataset(seed=seed); x=features(df); y=df["churned"].to_numpy(float)
+    rng=np.random.default_rng(seed); idx=rng.permutation(len(y)); cut=int(.8*len(y)); tr,te=idx[:cut],idx[cut:]
+    mean=x[tr].mean(axis=0); scale=x[tr].std(axis=0); scale[scale==0]=1
+    xs=(x-mean)/scale; xt=np.column_stack([np.ones(len(xs)),xs])
+    w=np.zeros(xt.shape[1]); pos=max((y[tr]==0).sum(),1)/max((y[tr]==1).sum(),1)
+    weights=np.where(y[tr]==1,min(pos,5),1)
+    for _ in range(1400):
+        p=sigmoid(xt[tr]@w); grad=xt[tr].T@((p-y[tr])*weights)/len(tr)+np.r_[0,np.full(len(w)-1,.002)]
+        w-=.08*grad
+    prob=sigmoid(xt[te]@w)
+    return df,mean,scale,w,x[te],y[te],prob
 
+def auc(y,p):
+    order=np.argsort(p); ranks=np.empty(len(order)); ranks[order]=np.arange(1,len(order)+1)
+    n1=y.sum(); n0=len(y)-n1
+    return float((ranks[y==1].sum()-n1*(n1+1)/2)/(n1*n0)) if n1 and n0 else 0.5
+
+df,mean,scale,w,x_test,y_test,probs=train()
 st.title("Customer Churn & Retention Intelligence Engine")
-st.caption("XGBoost · probability calibration · SHAP explainability · retention economics")
-st.info("Portfolio demo using reproducible synthetic customer data. Do not interpret its simulated ROI or scores as real customer outcomes.")
-
+st.caption("Churn prediction · logistic model · retention economics · interpretable feature drivers")
+st.info("Portfolio demo using reproducible synthetic customer data. Scores and ROI are illustrative, not real customer outcomes.")
 with st.sidebar:
     st.header("Decision controls")
-    threshold = st.slider("Churn probability threshold", .10, .90, .45, .05)
-    offer_cost = st.number_input("Retention offer cost ($ / customer)", 1, 500, 25)
-    save_rate = st.slider("Assumed save rate for targeted customers", .05, .80, .25, .05)
-    st.divider()
-    st.caption("The app trains on synthetic data at first load; cached results are reused during the session.")
-
-df = generate_dataset()
-fingerprint = f"{len(df)}-{int(df.churned.sum())}"
-x_test, y_test, probs, model, calibrated, shap_values, metrics = train_pipeline(fingerprint, df)
-preds = (probs >= threshold).astype(int)
-
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("ROC-AUC", f"{metrics['roc_auc']:.3f}")
-m2.metric("PR-AUC", f"{metrics['pr_auc']:.3f}")
-m3.metric("Brier score", f"{metrics['brier']:.3f}", help="Lower is better.")
-m4.metric("F1 at selected threshold", f"{f1_score(y_test, preds, zero_division=0):.3f}")
-
-tab_roi, tab_shap, tab_score, tab_data = st.tabs(["Retention economics", "Churn drivers (SHAP)", "Score a customer", "Sample data"])
-
-with tab_roi:
-    eval_df = x_test.copy()
-    eval_df["actual_churn"] = y_test.to_numpy()
-    eval_df["churn_probability"] = probs
-    eval_df["targeted"] = preds
-    eval_df["monthly_charge"] = x_test["monthly_charge"].to_numpy()
-    eval_df["estimated_net_value"] = np.where(preds == 1, eval_df["monthly_charge"] * save_rate * 6 - offer_cost, 0.0)
-    a, b, c = st.columns(3)
-    a.metric("Precision", f"{precision_score(y_test, preds, zero_division=0):.1%}")
-    b.metric("Recall", f"{recall_score(y_test, preds, zero_division=0):.1%}")
-    c.metric("Customers targeted", f"{int(preds.sum()):,}")
-    st.metric("Illustrative 6-month net retention value", f"${eval_df['estimated_net_value'].sum():,.0f}")
-    st.caption("Illustration = monthly charge × assumed save rate × 6 months − offer cost, for targeted customers. It is not a causal estimate.")
-    eval_df["probability_band"] = pd.cut(eval_df["churn_probability"], bins=np.linspace(0, 1, 21), include_lowest=True).astype(str)
-    distribution = eval_df.groupby(["probability_band", "actual_churn"], observed=False).size().unstack(fill_value=0)
-    st.subheader("Test-set calibrated churn probability distribution")
-    st.bar_chart(distribution)
-    st.dataframe(eval_df[["actual_churn", "churn_probability", "targeted", "estimated_net_value"]].head(25), use_container_width=True, hide_index=True)
-
-with tab_shap:
-    importance = pd.DataFrame({"feature": FEATURES, "mean_abs_shap": np.abs(shap_values).mean(axis=0)}).sort_values("mean_abs_shap")
-    st.subheader("Top features by mean absolute SHAP value")
-    st.bar_chart(importance.tail(10).set_index("feature")["mean_abs_shap"])
-    st.caption("SHAP values explain the underlying XGBoost model output. They describe associations learned from synthetic data, not causation.")
-
-with tab_score:
-    st.subheader("What-if customer scoring")
-    c1, c2, c3 = st.columns(3)
-    tenure = c1.slider("Tenure (months)", 1, 60, 8)
-    charge = c2.slider("Monthly charge ($)", 25.0, 160.0, 95.0)
-    tickets = c3.slider("Support tickets", 0, 10, 3)
-    c4, c5, c6 = st.columns(3)
-    drop = c4.slider("Usage drop (%)", -40.0, 85.0, 35.0)
-    contract = c5.selectbox("Contract", ["Month-to-Month", "One-Year", "Two-Year"])
-    autopay = c6.selectbox("Autopay enabled", [1, 0], format_func=lambda v: "Yes" if v else "No")
-    one = pd.DataFrame([{"tenure_months": tenure, "monthly_charge": charge, "support_tickets": tickets, "contract_type": contract, "autopay": autopay, "usage_drop_pct": drop}])
-    score = float(calibrated.predict_proba(make_features(one))[:, 1][0])
-    st.metric("Predicted churn probability", f"{score:.1%}")
-    st.progress(min(max(score, 0.0), 1.0))
-    st.write("**Suggested action:** " + ("Prioritize proactive retention outreach." if score >= threshold else "Monitor; no immediate offer under the current threshold."))
-
-with tab_data:
-    st.dataframe(df.head(100), use_container_width=True, hide_index=True)
-    st.download_button("Download synthetic customer data", df.to_csv(index=False).encode("utf-8"), "synthetic_customer_churn.csv", "text/csv")
+    threshold=st.slider("Churn probability threshold",.10,.90,.45,.05)
+    offer_cost=st.number_input("Retention offer cost ($ / customer)",1,500,25)
+    save_rate=st.slider("Assumed save rate",.05,.80,.25,.05)
+pred=(probs>=threshold).astype(int); tp=((pred==1)&(y_test==1)).sum(); fp=((pred==1)&(y_test==0)).sum(); fn=((pred==0)&(y_test==1)).sum()
+precision=tp/max(tp+fp,1); recall=tp/max(tp+fn,1); f1=2*precision*recall/max(precision+recall,1e-9)
+brier=float(np.mean((probs-y_test)**2))
+a,b,c,d=st.columns(4); a.metric("ROC-AUC",f"{auc(y_test,probs):.3f}"); b.metric("Brier score",f"{brier:.3f}"); c.metric("F1 score",f"{f1:.3f}"); d.metric("Test customers",f"{len(y_test):,}")
+tabs=st.tabs(["Retention economics","Churn drivers","Score a customer","Sample data"])
+with tabs[0]:
+    charges=x_test[:,1]; value=np.where(pred==1,charges*save_rate*6-offer_cost,0)
+    p,q,r=st.columns(3); p.metric("Precision",f"{precision:.1%}"); q.metric("Recall",f"{recall:.1%}"); r.metric("Customers targeted",f"{pred.sum():,}")
+    st.metric("Illustrative 6-month net retention value",f"${value.sum():,.0f}")
+    st.caption("Illustration = monthly charge × assumed save rate × 6 − offer cost, for targeted customers. Not a causal estimate.")
+    bins=np.linspace(0,1,11); hist=pd.DataFrame({"probability":pd.cut(probs,bins,include_lowest=True).astype(str),"actual churn":y_test}).groupby(["probability","actual churn"],observed=False).size().unstack(fill_value=0)
+    st.subheader("Churn probability distribution"); st.bar_chart(hist)
+    st.dataframe(pd.DataFrame({"actual_churn":y_test,"churn_probability":probs,"targeted":pred,"estimated_net_value":value}).head(25),use_container_width=True,hide_index=True)
+with tabs[1]:
+    names=["Tenure","Monthly charge","Support tickets","Autopay","Usage drop","Month-to-month","One-year","Two-year"]
+    importance=pd.Series(np.abs(w[1:]),index=names).sort_values()
+    st.subheader("Model coefficient magnitude (standardized features)")
+    st.bar_chart(importance)
+    st.caption("Coefficient magnitude indicates model influence direction-free; positive coefficients increase estimated churn odds, negative coefficients reduce them.")
+    st.dataframe(pd.DataFrame({"feature":names,"coefficient":w[1:]}).sort_values("coefficient",ascending=False),hide_index=True,use_container_width=True)
+with tabs[2]:
+    c1,c2,c3=st.columns(3); tenure=c1.slider("Tenure (months)",1,60,8); charge=c2.slider("Monthly charge ($)",25.0,160.0,95.0); tickets=c3.slider("Support tickets",0,10,3)
+    c4,c5,c6=st.columns(3); drop=c4.slider("Usage drop (%)",-40.0,85.0,35.0); contract=c5.selectbox("Contract",["Month-to-Month","One-Year","Two-Year"]); autopay=c6.selectbox("Autopay enabled",[1,0],format_func=lambda v:"Yes" if v else "No")
+    one=pd.DataFrame([{"tenure_months":tenure,"monthly_charge":charge,"support_tickets":tickets,"contract_type":contract,"autopay":autopay,"usage_drop_pct":drop}])
+    row=np.r_[1,(features(one)[0]-mean)/scale]; score=float(sigmoid(row@w))
+    st.metric("Predicted churn probability",f"{score:.1%}"); st.progress(score)
+    st.write("**Suggested action:** "+("Prioritize proactive retention outreach." if score>=threshold else "Monitor; no immediate offer under the current threshold."))
+with tabs[3]:
+    st.dataframe(df.head(100),use_container_width=True,hide_index=True)
+    st.download_button("Download synthetic customer data",df.to_csv(index=False).encode(),"synthetic_customer_churn.csv","text/csv")
